@@ -1,0 +1,208 @@
+# 3Dtset.py
+import os
+import re
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg", force=True)
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+from matplotlib import cm, colors
+from tqdm import tqdm
+
+matplotlib.rcParams['font.sans-serif'] = ['SimHei']
+matplotlib.rcParams['axes.unicode_minus'] = False
+
+Z_MIN = None   
+Z_MAX = None   
+N_TICKS = 6 
+
+def read_hitachi_eem(filepath):
+    try:
+        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+    except Exception as e:
+        print(f"❌")
+        return None, None, None, None
+
+    start_idx = None
+    for i, line in enumerate(lines):
+        if line.strip().startswith("Data points"):
+            start_idx = i + 1
+            break
+    if start_idx is None:
+        print(f"⚠️")
+        return None, None, None, None
+
+    data_lines = [l.strip() for l in lines[start_idx:] if l.strip()]
+    header_parts = re.split(r'\s+', data_lines[0])
+    try:
+        ex = np.array([float(x) for x in header_parts if x != ''])
+    except:
+        print(f"⚠️")
+        return None, None, None, None
+
+    em_list, matrix = [], []
+    for line in data_lines[1:]:
+        parts = re.split(r'\s+', line)
+        if len(parts) < 2:
+            continue
+        try:
+            em_val = float(parts[0])
+            row_vals = []
+            for v in parts[1:]:
+                try:
+                    val = float(v)
+                    if abs(val) >= 9999:
+                        val = np.nan
+                except:
+                    val = np.nan
+                row_vals.append(val)
+            em_list.append(em_val)
+            matrix.append(row_vals)
+        except:
+            continue
+
+    em = np.array(em_list)
+    intensity = np.array(matrix)
+
+    if ex.size == 0 or em.size == 0:
+        return None, None, None, None
+    if ex[0] > ex[-1]:
+        ex = ex[::-1]
+        intensity = intensity[:, ::-1]
+    if em[0] > em[-1]:
+        em = em[::-1]
+        intensity = intensity[::-1, :]
+
+    return ex, em, intensity, None
+
+regions = {
+    'R1': {'Ex': (200, 250), 'Em': (250, 330)},
+    'R2': {'Ex': (200, 250), 'Em': (330, 380)},
+    'R3': {'Ex': (200, 250), 'Em': (380, 550)},
+    'R4': {'Ex': (250, 380), 'Em': (250, 380)},
+    'R5': {'Ex': (250, 450), 'Em': (380, 550)},
+}
+
+def calc_region_intensity(ex, em, intensity, region):
+    mask_ex = (ex >= region['Ex'][0]) & (ex <= region['Ex'][1])
+    mask_em = (em >= region['Em'][0]) & (em <= region['Em'][1])
+    sub = intensity[np.ix_(mask_em, mask_ex)]
+    if sub.size == 0:
+        return np.nan
+    return np.nanmean(sub)
+
+def calc_rli(ex, em, intensity):
+    R = {}
+    for key, reg in regions.items():
+        R[key] = calc_region_intensity(ex, em, intensity, reg)
+    numerator = (R['R3'] + R['R5']) - (R['R1'] + R['R2'] + R['R4'])
+    denominator = sum(R.values())
+    return (np.nan if denominator == 0 else numerator / denominator), R
+
+folder = r"E:\desktop\3"
+save_fig_folder = os.path.join(folder, "1")
+os.makedirs(save_fig_folder, exist_ok=True)
+
+txt_files = [f for f in os.listdir(folder) if f.lower().endswith(".txt")]
+if not txt_files:
+    print("⚠️", folder)
+    raise SystemExit
+
+zmin_auto, zmax_auto = np.inf, -np.inf
+for f in txt_files:
+    ex, em, intensity, _ = read_hitachi_eem(os.path.join(folder, f))
+    if ex is None:
+        continue
+    # skip all-nan arrays
+    if np.all(np.isnan(intensity)):
+        continue
+    zmin_auto = min(zmin_auto, np.nanmin(intensity))
+    zmax_auto = max(zmax_auto, np.nanmax(intensity))
+
+if Z_MIN is None:
+    z_min = zmin_auto
+else:
+    z_min = float(Z_MIN)
+
+if Z_MAX is None:
+    z_max = zmax_auto
+else:
+    z_max = float(Z_MAX)
+
+if not np.isfinite(z_min) or not np.isfinite(z_max):
+    raise ValueError("no meaksure")
+
+print(f"\n⤷ (vmin, vmax) = ({z_min:.2f}, {z_max:.2f})\n")
+
+ticks = np.linspace(z_min, z_max, N_TICKS)
+if abs(z_max - z_min) >= 100:
+    ticklabels = [f"{int(round(t))}" for t in ticks]
+else:
+    ticklabels = [f"{t:.2f}" for t in ticks]
+
+results = []
+for file in tqdm(txt_files, desc="proceed", ncols=80):
+    try:
+        path = os.path.join(folder, file)
+        ex, em, intensity, _ = read_hitachi_eem(path)
+        if ex is None:
+            print(f"worse")
+            continue
+
+        if np.all(np.isnan(intensity)):
+            print(f": {file}（全 NaN）")
+            continue
+
+        rli, R = calc_rli(ex, em, intensity)
+        results.append([file, rli, R['R1'], R['R2'], R['R3'], R['R4'], R['R5']])
+
+        base = os.path.splitext(file)[0]
+        save2d = os.path.join(save_fig_folder, base + "_EEM_2D.png")
+        save3d = os.path.join(save_fig_folder, base + "_EEM_3D.png")
+
+        plt.figure(figsize=(8,6))
+        norm = colors.Normalize(vmin=z_min, vmax=z_max)
+        cf = plt.contourf(em, ex, intensity.T, levels=200, cmap='turbo', norm=norm)
+        plt.xlabel(" Em (nm)")
+        plt.ylabel("Ex (nm)")
+        plt.title(f"FF")
+        cbar = plt.colorbar(cf, ticks=ticks, fraction=0.046, pad=0.04)
+        cbar.set_label("(a.u.)")
+        cbar.ax.set_yticklabels(ticklabels)
+        plt.savefig(save2d, dpi=300, bbox_inches='tight')
+        plt.close()
+
+        X, Y = np.meshgrid(em, ex)
+        Z = intensity.T
+        fig = plt.figure(figsize=(9,7))
+        ax = fig.add_subplot(111, projection='3d')
+        norm = colors.Normalize(vmin=z_min, vmax=z_max)
+        mappable = cm.ScalarMappable(norm=norm, cmap='turbo')
+        mappable.set_array([]) 
+        surf = ax.plot_surface(X, Y, Z, facecolors=mappable.to_rgba(Z),
+                               linewidth=0, antialiased=True, rstride=1, cstride=1)
+        ax.set_xlim(np.nanmin(em), np.nanmax(em))
+        ax.set_ylim(np.nanmin(ex), np.nanmax(ex))
+        ax.set_xlabel("Em (nm)")
+        ax.set_ylabel("Ex (nm)")
+        ax.set_zlabel("(a.u.)")
+        ax.set_title(f"FF")
+        ax.view_init(elev=30, azim=240)
+
+        cbar = fig.colorbar(mappable, ax=ax, ticks=ticks, shrink=0.55, aspect=12, pad=0.12, location='left')
+        cbar.set_label("Fluorescence Intensity (a.u.)")
+        cbar.ax.set_yticklabels(ticklabels) 
+
+        plt.tight_layout()
+        plt.savefig(save3d, dpi=300, bbox_inches='tight')
+        plt.close()
+
+    except Exception as e:
+        print(f"❌")
+        continue
+
+df = pd.DataFrame(results, columns=['Sample','RLI','R1','R2','R3','R4','R5'])
+csv_out = os.path.join(save_fig_folder, "1.csv")
+df.to_csv(csv_out, index=False, encoding='utf-8-sig')
