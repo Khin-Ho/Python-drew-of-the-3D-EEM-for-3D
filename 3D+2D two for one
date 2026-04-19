@@ -1,0 +1,144 @@
+import os
+import re
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg", force=True)
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+
+matplotlib.rcParams['font.sans-serif'] = ['SimHei']
+matplotlib.rcParams['axes.unicode_minus'] = False
+
+def read_hitachi_eem(filepath):
+    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+        lines = f.readlines()
+
+    start_idx = None
+    for i, line in enumerate(lines):
+        if line.strip().startswith("Data points"):
+            start_idx = i + 1
+            break
+    if start_idx is None:
+        print(f"Data points {filepath}")
+        return None, None, None, None
+
+    data_lines = [l.strip() for l in lines[start_idx:] if l.strip()]
+    header_parts = re.split(r'\s+', data_lines[0])
+    ex = np.array([float(x) for x in header_parts if x != ''])
+
+    em_list = []
+    matrix = []
+    for line in data_lines[1:]:
+        parts = re.split(r'\s+', line)
+        if len(parts) < 2: continue
+        try:
+            em_val = float(parts[0])
+            row_vals = []
+            for v in parts[1:]:
+                try:
+                    val = float(v)
+                    if abs(val) >= 9999: val = np.nan
+                except:
+                    val = np.nan
+                row_vals.append(val)
+            em_list.append(em_val)
+            matrix.append(row_vals)
+        except:
+            continue
+
+    em = np.array(em_list)
+    intensity = np.array(matrix)
+
+    if ex[0] > ex[-1]:
+        ex = ex[::-1]
+        intensity = intensity[:, ::-1]
+    if em[0] > em[-1]:
+        em = em[::-1]
+        intensity = intensity[::-1, :]
+
+    return ex, em, intensity, None
+
+regions = {
+    'R1': {'Ex': (200, 250), 'Em': (250, 330)},
+    'R2': {'Ex': (200, 250), 'Em': (330, 380)},
+    'R3': {'Ex': (200, 250), 'Em': (380, 550)},
+    'R4': {'Ex': (250, 380), 'Em': (250, 380)},
+    'R5': {'Ex': (250, 450), 'Em': (380, 550)},
+}
+
+def calc_region_intensity(ex, em, intensity, region):
+    mask_ex = (ex >= region['Ex'][0]) & (ex <= region['Ex'][1])
+    mask_em = (em >= region['Em'][0]) & (em <= region['Em'][1])
+    sub_intensity = intensity[np.ix_(mask_em, mask_ex)]
+    if sub_intensity.size == 0: return np.nan
+    return np.nanmean(sub_intensity)
+
+def calc_rli(ex, em, intensity):
+    R = {}
+    for key, reg in regions.items():
+        R[key] = calc_region_intensity(ex, em, intensity, reg)
+    numerator = (R['R3'] + R['R5']) - (R['R1'] + R['R2'] + R['R4'])
+    denominator = sum(R.values())
+    return (np.nan if denominator==0 else numerator/denominator), R
+
+folder = r"E:\desktop\3"
+save_fig_folder = os.path.join(folder, "1")
+os.makedirs(save_fig_folder, exist_ok=True)
+
+results = []
+for file in os.listdir(folder):
+    if not file.lower().endswith(".txt"): continue
+    path = os.path.join(folder, file)
+    ex, em, intensity, _ = read_hitachi_eem(path)
+    if ex is None: continue
+
+    rli, R = calc_rli(ex, em, intensity)
+    results.append([file, rli, R['R1'], R['R2'], R['R3'], R['R4'], R['R5']])
+
+    plt.figure(figsize=(8,6))
+    plt.contourf(em, ex, intensity.T, levels=200, cmap='turbo')
+    plt.xlabel('Em (nm)')
+    plt.ylabel('Ex (nm)')
+    plt.title(f"{file}")
+    plt.colorbar(label='(a.u.)')
+    save2d = os.path.join(save_fig_folder, file.replace('.txt','_EEM_2D.png').replace('.TXT','_EEM_2D.png'))
+    plt.savefig(save2d, dpi=300, bbox_inches='tight')
+    plt.close()
+
+    X, Y = np.meshgrid(em, ex)
+    Z = intensity.T
+
+    fig = plt.figure(figsize=(9,7))
+    ax = fig.add_subplot(111, projection='3d')
+
+    surf = ax.plot_surface(
+        X, Y, Z,
+        cmap='turbo', linewidth=0.2, antialiased=True,
+        edgecolor='k', rstride=3, cstride=3, alpha=0.95
+    )
+
+    ax.set_xlim(np.nanmin(em), np.nanmax(em))
+    ax.set_ylim(np.nanmin(ex), np.nanmax(ex))
+
+    ax.set_xlabel('Em (nm)', labelpad=10)
+    ax.set_ylabel('Ex (nm)', labelpad=10)
+    ax.set_zlabel('(a.u.)', labelpad=10)
+    ax.set_title(f"{file}1")
+
+    ax.view_init(elev=30, azim=60+180)
+
+    cbar = fig.colorbar(surf, shrink=0.55, aspect=12, pad=0.12, location='left')
+    cbar.set_label('Fluorescence Intensity (a.u.)')
+
+    plt.tight_layout()
+    save3d = os.path.join(save_fig_folder, file.replace('.txt','_EEM_3D.png').replace('.TXT','_EEM_3D.png'))
+    plt.savefig(save3d, dpi=300, bbox_inches='tight')
+    plt.close()
+
+    print(f"✅ {file} done：\n   - 2D: {save2d}\n   - 3D: {save3d}")
+
+df = pd.DataFrame(results, columns=['Sample','RLI','R1','R2','R3','R4','R5'])
+csv_out = os.path.join(save_fig_folder, "2.csv")
+df.to_csv(csv_out, index=False, encoding='utf-8-sig')
+print("\n✅ save path:", save_fig_folder)
